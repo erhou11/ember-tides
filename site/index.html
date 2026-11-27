@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Ember Tides — a small onchain art toy</title>
+<meta name="description" content="Ember Tides: a tiny interactive particle piece. Stir the tide, watch embers cool. Seed lives in the URL." />
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #05070f; }
+  body {
+    overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    color: #cfd8e6;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #sea { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: crosshair; }
+  .vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(120% 90% at 50% 108%, rgba(255,120,40,.10), transparent 60%),
+                radial-gradient(90% 70% at 50% 50%, transparent 55%, rgba(0,0,0,.55) 100%);
+    mix-blend-mode: screen;
+  }
+  header {
+    position: fixed; top: 0; left: 0; right: 0;
+    display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+    padding: 18px 20px; pointer-events: none;
+    text-transform: uppercase; letter-spacing: .18em; font-size: 10px;
+    color: rgba(207,216,230,.62);
+  }
+  header h1 {
+    margin: 0; font-size: 12px; font-weight: 600; letter-spacing: .32em;
+    color: rgba(255,225,196,.92); text-shadow: 0 0 18px rgba(255,140,60,.45);
+  }
+  #seed { white-space: nowrap; }
+  footer {
+    position: fixed; bottom: 0; left: 0; right: 0;
+    display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+    padding: 14px 20px calc(14px + env(safe-area-inset-bottom));
+    font-size: 10px; letter-spacing: .14em; text-transform: uppercase;
+    color: rgba(207,216,230,.42); pointer-events: none;
+  }
+  footer a { color: rgba(255,214,180,.72); text-decoration: none; pointer-events: auto; }
+  footer a:hover { color: #ffd6b4; }
+  .hint { opacity: .85; }
+  #note {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    max-width: 28rem; padding: 22px 26px; border: 1px solid rgba(255,180,120,.28);
+    background: rgba(8,10,18,.92); color: #e6dccf; font-size: 13px; line-height: 1.6;
+    letter-spacing: .02em; text-transform: none; display: none; box-shadow: 0 20px 60px rgba(0,0,0,.6);
+  }
+  #note.open { display: block; }
+  #note b { color: #ffcf9e; letter-spacing: .1em; }
+  #note button {
+    margin-top: 14px; font: inherit; font-size: 11px; letter-spacing: .16em; text-transform: uppercase;
+    background: none; border: 1px solid rgba(255,180,120,.4); color: #ffcf9e; padding: 8px 14px; cursor: pointer;
+  }
+  @media (max-width: 560px) {
+    header { padding: 14px 16px; }
+    footer { padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); flex-wrap: wrap; }
+    .hint { display: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="sea" aria-label="Interactive ember particle field"></canvas>
+<div class="vignette"></div>
+<header>
+  <h1>Ember Tides</h1>
+  <span id="seed">seed —</span>
+</header>
+<footer>
+  <span class="hint">drag to stir · click to flare · R reseeds · ? about</span>
+  <span>onchain with <a href="https://fs.abx.io" target="_blank" rel="noreferrer">ABX FS</a></span>
+</footer>
+<div id="note" role="dialog" aria-modal="true" aria-labelledby="note-title">
+  <b id="note-title">Ember Tides</b>
+  <p>A field of embers drifts over a dark sea. Drag to draw a warm current through it, click to drop a flare, press <kbd>R</kbd> for a new tide.</p>
+  <p>The seed lives in the URL, so any view can be handed on: same seed, same tide, same colors. No server, no accounts, no tracking — one HTML document, published to ABX FS.</p>
+  <button id="note-close" type="button">Close</button>
+</div>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('sea');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const seedEl = document.getElementById('seed');
+  const note = document.getElementById('note');
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  /* ---------- deterministic random ---------- */
+  function hashString(s) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h >>> 0;
+  }
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function randomSeed() {
+    const words = ['drift', 'kelp', 'moon', 'salt', 'tide', 'wake', 'reef', 'haze', 'dusk', 'shoal'];
+    const w = words[Math.floor(Math.random() * words.length)];
+    return w + '-' + Math.random().toString(36).slice(2, 6);
+  }
+
+  /* ---------- state ---------- */
+  let W = 0, H = 0, dpr = 1;
+  let seed = 'drift-0000';
+  let rand = mulberry32(1);
+  let hueShift = 0, waveFreq = 1.2, waveSpeed = 0.55, swell = 0.5;
+  let t = 0, last = 0;
+  const particles = [];
+  const motes = [];
+  const MAX_PARTICLES = reduceMotion ? 420 : window.innerWidth < 620 ? 1100 : 2600;
+  let sprite = null;
+
+  function makeSprite() {
+    const size = 64;
+    const c = document.createElement('canvas');
+    c.width = c.height = size;
+    const g = c.getContext('2d');
+    const grad = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+    grad.addColorStop(0, 'rgba(255,255,255,1)');
+    grad.addColorStop(0.25, 'rgba(255,226,186,0.72)');
+    grad.addColorStop(0.60, 'rgba(255,140,60,0.20)');
+    grad.addColorStop(1, 'rgba(255,90,30,0)');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, size, size);
+    return c;
+  }
+
+  function applySeed(next) {
+    seed = next || randomSeed();
+    rand = mulberry32(hashString(seed));
+    hueShift = Math.floor(rand() * 46) - 12;
+    waveFreq = 0.7 + rand() * 1.4;
+    waveSpeed = 0.25 + rand() * 0.7;
+    swell = 0.25 + rand() * 0.7;
+    seedEl.textContent = 'seed ' + seed;
+    if (location.hash.slice(1) !== seed) {
+      history.replaceState(null, '', '#' + seed);
+    }
+  }
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#05070f';
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  /* ---------- particles ---------- */
+  function emit(x, y, heat, spread, size) {
+    if (particles.length >= MAX_PARTICLES) particles.shift();
+    const a = Math.random() * Math.PI * 2;
+    const r = Math.random() * spread;
+    particles.push({
+      x: x + Math.cos(a) * r,
+      y: y + Math.sin(a) * r * 0.6,
+      vx: (Math.random() - 0.5) * 0.22,
+      vy: -0.05 - Math.random() * 0.22,
+      life: 1,
+      decay: 0.0016 + Math.random() * 0.0038,
+      heat: Math.min(1, heat * (0.72 + Math.random() * 0.4)),
+      size: size * (0.55 + Math.random() * 0.9),
+      wob: Math.random() * Math.PI * 2,
+      wobRate: 0.4 + Math.random() * 1.6
+    });
+  }
+
+  function tideHeight(x) {
+    return H * (0.90 + 0.035 * swell)
+      - Math.sin((x / W) * Math.PI * 2 * waveFreq + t * waveSpeed) * H * 0.035 * swell
+      - Math.sin((x / W) * Math.PI * 5.3 - t * waveSpeed * 1.7) * H * 0.012 * swell;
+  }
+
+  /* ---------- pointer ---------- */
+  const pointer = { x: 0, y: 0, px: 0, py: 0, active: false, down: false };
+
+  function setPointer(e) {
+    const rect = canvas.getBoundingClientRect();
+    pointer.px = pointer.active ? pointer.x : e.clientX - rect.left;
+    pointer.py = pointer.active ? pointer.y : e.clientY - rect.top;
+    pointer.x = e.clientX - rect.left;
+    pointer.y = e.clientY - rect.top;
+    pointer.active = true;
+  }
+
+  canvas.addEventListener('pointermove', (e) => setPointer(e), { passive: true });
+  canvas.addEventListener('pointerdown', (e) => {
+    setPointer(e);
+    pointer.down = true;
+    flare(pointer.x, pointer.y, 1);
+  });
+  window.addEventListener('pointerup', () => { pointer.down = false; });
+  canvas.addEventListener('pointerleave', () => { pointer.active = false; });
+  canvas.addEventListener('pointercancel', () => { pointer.active = false; });
+
+  window.addEventListener('keydown', (e) => {
+    const k = e.key.toLowerCase();
+    if (k === 'r') applySeed(randomSeed());
+    else if (k === '?' || k === '/') note.classList.toggle('open');
+    else if (k === 'escape') note.classList.remove('open');
+  });
+  document.getElementById('note-close').addEventListener('click', () => note.classList.remove('open'));
+  window.addEventListener('hashchange', () => {
+    const h = decodeURIComponent(location.hash.slice(1)).trim();
+    if (h && h !== seed) applySeed(h);
+  });
+
+  function flare(x, y, power) {
+    const n = reduceMotion ? 22 : 70;
+    for (let i = 0; i < n; i++) emit(x, y, 1, 6 + i * 0.35, 1.5);
+    for (let i = 0; i < n * 0.5; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 0.6 + Math.random() * 1.9;
+      if (particles.length >= MAX_PARTICLES) particles.shift();
+      particles.push({
+        x, y,
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 0.3,
+        life: 1, decay: 0.004 + Math.random() * 0.005,
+        heat: 0.9 * power, size: 0.9 + Math.random() * 1.1,
+        wob: Math.random() * 6.28, wobRate: 2 + Math.random() * 3
+      });
+    }
+  }
+
+  /* ---------- frame ---------- */
+  function frame(now) {
+    const dt = Math.min(48, now - (last || now));
+    last = now;
+    t += dt / 1000;
+
+    // motion-blur clear
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = 'rgba(5,7,15,' + (pointer.down ? 0.10 : 0.17) + ')';
+    ctx.fillRect(0, 0, W, H);
+
+    // dim horizon glow that breathes with the tide
+    ctx.globalCompositeOperation = 'lighter';
+    const glow = ctx.createLinearGradient(0, H * 0.62, 0, H);
+    const gAlpha = 0.030 + 0.018 * Math.sin(t * 0.5);
+    glow.addColorStop(0, 'rgba(10,20,40,0)');
+    glow.addColorStop(1, `hsla(${22 + hueShift}, 90%, 44%, ${gAlpha})`);
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, H * 0.5, W, H * 0.5);
+
+    // ambient surf: embers lifting off the water line all along the tide
+    if (!reduceMotion) {
+      const surf = Math.round((MAX_PARTICLES / 130) * (window.innerWidth < 620 ? 0.8 : 1));
+      for (let i = 0; i < surf; i++) {
+        const x = Math.random() * W;
+        const belt = tideHeight(x);
+        emit(x, belt + (Math.random() - 0.5) * 10, 0.34 + Math.random() * 0.34, 6, 1.35);
+      }
+      // occasional crest bursts that ride a slow wave
+      const phase = (t * 0.02) % 1;
+      const cx = phase * W * 1.6 - W * 0.3;
+      if (Math.random() < 0.25) {
+        for (let j = 0; j < 5; j++) emit(cx + (Math.random() - 0.5) * 90, tideHeight(cx) + (Math.random() - 0.5) * 12, 0.5, 4, 1.7);
+      }
+    }
+
+    // slow wandering motes above the water, like lit ash on a calm night
+    ctx.globalCompositeOperation = 'lighter';
+    for (const m of motes) {
+      m.a += m.rate * (dt / 1000);
+      m.x += (Math.cos(m.a) * m.drift + 0.06) * (dt / 16.67);
+      m.y += (Math.sin(m.a * 0.7) * m.drift * 0.6 - 0.05) * (dt / 16.67);
+      if (m.x > W + 20) m.x = -20;
+      if (m.y < H * 0.05) m.y = H * 0.62;
+      if (m.y > H * 0.66) m.y = H * 0.06;
+      const tw = 0.55 + 0.45 * Math.sin(t * m.tw + m.a);
+      const r = m.r * (2.6 + tw * 2.2);
+      ctx.globalAlpha = 0.16 + tw * 0.34;
+      ctx.drawImage(sprite, m.x - r / 2, m.y - r / 2, r, r);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+
+    // pointer current
+    if (pointer.active) {
+      const dx = pointer.x - pointer.px, dy = pointer.y - pointer.py;
+      const speed = Math.min(1, Math.hypot(dx, dy) / 18);
+      const n = reduceMotion ? 1 : 2 + Math.floor(speed * 5);
+      for (let i = 0; i < n; i++) {
+        const f = i / Math.max(1, n);
+        const x = pointer.px + dx * f, y = pointer.py + dy * f;
+        emit(x, y, 0.55 + speed * 0.45, 5 + speed * 10, 1.25 + speed * 1.1);
+      }
+      pointer.px = pointer.x; pointer.py = pointer.y;
+    }
+
+    const spriteSize = sprite.width;
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= p.decay * (dt / 16.67);
+      if (p.life <= 0) { particles.splice(i, 1); continue; }
+
+      p.wob += p.wobRate * (dt / 1000);
+      p.vx += Math.sin(p.y * 0.006 + t * 0.6 + p.wob) * 0.006;
+      p.vy += Math.sin(p.x * 0.004 - t * 0.4 + p.wob * 0.5) * 0.004;
+      p.vx *= 0.995; p.vy = p.vy * 0.995 - 0.0015;
+      p.x += p.vx * (dt / 16.67);
+      p.y += p.vy * (dt / 16.67);
+
+      if (p.x < -40 || p.x > W + 40 || p.y < -40 || p.y > H + 40) {
+        particles.splice(i, 1); continue;
+      }
+
+      const heat = p.heat * p.life;
+      const hue = 38 - 28 * (1 - p.life) + hueShift;
+      const light = 46 + 26 * heat;
+      const alpha = Math.min(0.92, 0.10 + p.life * 0.55) * (0.5 + heat * 0.5);
+      const size = p.size * (1.6 + p.life * 1.6);
+
+      ctx.globalAlpha = Math.max(0, alpha);
+      ctx.fillStyle = `hsl(${hue} 100% ${light}%)`;
+      ctx.drawImage(sprite, p.x - size / 2, p.y - size / 2, size, size);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+
+    // faint reflection of the ember field on the sea
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.fillStyle = 'rgba(255,120,50,0.012)';
+    ctx.fillRect(0, tideHeight(W / 2), W, H);
+    ctx.globalCompositeOperation = 'source-over';
+
+    requestAnimationFrame(frame);
+  }
+
+  /* ---------- boot ---------- */
+  function seedMotes() {
+    motes.length = 0;
+    const n = reduceMotion ? 14 : window.innerWidth < 620 ? 26 : 46;
+    for (let i = 0; i < n; i++) {
+      motes.push({
+        x: rand() * W,
+        y: H * (0.1 + rand() * 0.5),
+        a: rand() * Math.PI * 2,
+        rate: 0.15 + rand() * 0.35,
+        drift: 0.10 + rand() * 0.22,
+        r: 0.9 + rand() * 1.5,
+        tw: 0.4 + rand() * 1.2
+      });
+    }
+  }
+
+  const initial = decodeURIComponent(location.hash.slice(1)).trim();
+  applySeed(initial || randomSeed());
+  sprite = makeSprite();
+  resize();
+  seedMotes();
+  window.addEventListener('resize', resize);
+  // a first breath of embers along the tide, so the piece is never empty
+  for (let i = 0; i < 160; i++) {
+    const x = Math.random() * W;
+    emit(x, tideHeight(x), 0.4 + Math.random() * 0.4, 8, 1.4);
+  }
+  requestAnimationFrame(frame);
+
+  // tiny self-check hook used by the deployment walkthrough
+  window.__emberTides = {
+    seed: () => seed,
+    count: () => particles.length,
+    flare,
+  };
+})();
+</script>
+</body>
+</html>
